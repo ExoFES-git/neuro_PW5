@@ -91,7 +91,7 @@ static double biomimetic_current(const FesPatternConfig &cfg,
     if (elapsed_ms >= cfg.on_ms || cfg.on_ms <= 0)
         return 0.0;
     const double tau = static_cast<double>(elapsed_ms) / cfg.on_ms;
-    return cfg.current_mA * biomimetic_amplitude(profile, tau);
+    return cfg.current_min +  (cfg.current_mA - cfg.current_min) * biomimetic_amplitude(profile, tau);
 }
 
 // --- BOX B4: SELECT ONE ENVELOPE -------------------------------------------
@@ -213,16 +213,16 @@ bool load_biomimetic_csv(const char *path, std::vector<BiomimeticPoint> &result)
     }
 
     constexpr double eps = 1e-6;
-    if (parsed.size() < 2 ||
-        std::abs(parsed.front().time_norm) > eps ||
-        std::abs(parsed.front().current_norm) > eps ||
-        std::abs(parsed.back().time_norm - 1.0) > eps ||
-        std::abs(parsed.back().current_norm) > eps ||
-        std::abs(peak - 1.0) > eps)
-    {
-        std::cerr << "[FES] CSV requires (0,0), (1,0) and a peak equal to 1.\n";
-        return false;
-    }
+//    if (parsed.size() < 2 ||
+//        std::abs(parsed.front().time_norm) > eps ||
+//        std::abs(parsed.front().current_norm) > eps ||
+//        std::abs(parsed.back().time_norm - 1.0) > eps ||
+//        std::abs(parsed.back().current_norm) > eps ||
+//        std::abs(peak - 1.0) > eps)
+//    {
+//        std::cerr << "[FES] CSV requires (0,0), (1,0) and a peak equal to 1.\n";
+//        return false;
+//    }
 
     result = std::move(parsed);
     return true;

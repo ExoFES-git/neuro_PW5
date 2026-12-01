@@ -19,6 +19,7 @@ struct FesPatternConfig
     int repetitions = 1;
     int ramp_up_ms = 0;       // Trapezoid: included in ON
     int ramp_down_ms = 0;     // Trapezoid: included in ON
+    double current_min = 20.0;
 };
 
 enum class FesPatternType
@@ -58,3 +59,4 @@ double current_during_fes_on(const FesPatternConfig &cfg,
     FesPatternType type, long long elapsed_ms,
     const std::vector<BiomimeticPoint> &active_biomimetic_profile);
 void configure_fes_pattern(FesPatternType type);
+
