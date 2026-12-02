@@ -3,8 +3,9 @@
 #include <memory>
 
 #include "workshop_settings.hpp"
-#include "data_logger.hpp"
-#include "ml_stimulator.h"
+
+class DataLogger;
+class ml_stimulator;
 
 // ============================================================================
 // WORKSHOP INTERNAL API - used by the console and pattern modules.
@@ -21,7 +22,8 @@ enum GUI_State
     BIOMIMETIC = 6,
     START_EXERCISE = 7,
     STOP_EXERCISE = 8,
-    EXIT = 9
+    EXIT = 9,
+    FLEXION_EXTENSION = 10
 };
 
 extern WorkshopSettings workshop_settings;

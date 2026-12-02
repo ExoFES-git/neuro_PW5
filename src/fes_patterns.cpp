@@ -14,8 +14,9 @@
 FesPatternConfig rectangular_config;
 FesPatternConfig trapezoidal_config;
 FesPatternConfig biomimetic_config;
-std::mutex biomimetic_config_mutex;
+std::mutex fes_config_mutex;
 std::vector<BiomimeticPoint> biomimetic_profile;
+FesSequenceConfig flexion_extension_config;
 std::atomic<FesPatternType> selected_fes_pattern{FesPatternType::NONE};
 
 // ============================================================================
@@ -28,6 +29,7 @@ const char *fes_pattern_name(FesPatternType type)
     case FesPatternType::RECTANGULAR: return "Rectangular";
     case FesPatternType::TRAPEZOIDAL: return "Trapezoidal";
     case FesPatternType::BIOMIMETIC: return "Biomimetic";
+    case FesPatternType::FLEXION_EXTENSION: return "Biceps / triceps";
     default: return "None";
     }
 }
@@ -84,14 +86,15 @@ static double trapezoidal_current(const FesPatternConfig &cfg, long long elapsed
 }
 
 // --- BOX B3: BIOMIMETIC ENVELOPE ------------------------------------------
-// Convert elapsed time to [0,1], interpolate the CSV, scale by peak current.
+// Map the normalized CSV to [minimum, maximum] during ON. OFF stays at zero.
 static double biomimetic_current(const FesPatternConfig &cfg,
     long long elapsed_ms, const std::vector<BiomimeticPoint> &profile)
 {
-    if (elapsed_ms >= cfg.on_ms || cfg.on_ms <= 0)
+    if (elapsed_ms < 0 || elapsed_ms >= cfg.on_ms || cfg.on_ms <= 0 || profile.size() < 2)
         return 0.0;
     const double tau = static_cast<double>(elapsed_ms) / cfg.on_ms;
-    return cfg.current_mA * biomimetic_amplitude(profile, tau);
+    return cfg.current_min_mA + (cfg.current_mA - cfg.current_min_mA) *
+           biomimetic_amplitude(profile, tau);
 }
 
 // --- BOX B4: SELECT ONE ENVELOPE -------------------------------------------
@@ -112,13 +115,49 @@ double current_during_fes_on(const FesPatternConfig &cfg,
     return 0.0;
 }
 
+// Advance one phase at a time so a delayed control tick cannot skip a pause.
+bool advance_fes_phase(const FesSequenceConfig &sequence, FesSequenceState &state,
+                       long long elapsed_ms)
+{
+    if (state.phase != FesPatternPhase::ON && state.phase != FesPatternPhase::OFF)
+        return false;
+
+    const auto &cfg = sequence.movements[state.movement].config;
+    if (state.phase == FesPatternPhase::ON)
+    {
+        if (elapsed_ms < cfg.on_ms)
+            return false;
+        state.phase = FesPatternPhase::OFF;
+    }
+    else
+    {
+        if (elapsed_ms < cfg.off_ms)
+            return false;
+
+        if (state.movement + 1 < sequence.movement_count)
+            ++state.movement;
+        else if (state.repetition < sequence.repetitions)
+        {
+            state.movement = 0;
+            ++state.repetition;
+        }
+        else
+        {
+            state.phase = FesPatternPhase::COMPLETE;
+            return true;
+        }
+        state.phase = FesPatternPhase::ON;
+    }
+    return true;
+}
+
 
 // ============================================================================
 // BOX C - BIOMIMETIC CSV (one read on command 6; never in control loop)
 // ============================================================================
 // CSV is loaded on command 6 in the terminal thread, not in the control loop.
 // Format: time_norm,current_norm; strictly increasing x, both axes in [0,1].
-// A zero start/end and a unit peak ensure exactly 0..Ipeak scaling.
+// A zero start/end and a unit peak define the reusable normalized ON shape.
 std::string trim_csv_field(const std::string &s)
 {
     const auto first = s.find_first_not_of(" \t\r\n");
@@ -250,29 +289,18 @@ bool read_terminal_int(const std::string &prompt, int &value)
     return (ss >> value) && !(ss >> extra);
 }
 
-// Pattern configuration runs in the terminal thread, NOT in the Exo callback.
-// Values are copied to active_fes_config once at START_EXERCISE.
-void configure_fes_pattern(FesPatternType type)
+static bool read_fes_movement(FesPatternType type, FesPatternConfig &cfg,
+                              std::vector<BiomimeticPoint> &profile, const char *csv_path)
 {
-    if (fes_pattern_running.load())
-    {
-        std::cout << "[WARNING] Cannot reconfigure FES during an active pattern.\n";
-        return;
-    }
-
-    FesPatternConfig cfg;
-    std::vector<BiomimeticPoint> loaded_biomimetic;
     if (type == FesPatternType::BIOMIMETIC)
     {
-        // A failed command 6 must not leave a stale pattern selected for 7.
-        selected_fes_pattern.store(FesPatternType::NONE);
-        if (!load_biomimetic_csv(workshop_settings.biomimetic_csv_path, loaded_biomimetic))
+        if (!load_biomimetic_csv(csv_path, profile))
         {
             std::cout << "[WARNING] Biomimetic pattern not selected. Command 7 remains AntiG-only.\n";
-            return;
+            return false;
         }
-        std::cout << "[FES] Loaded " << loaded_biomimetic.size()
-                  << " biomimetic points from " << workshop_settings.biomimetic_csv_path << ".\n";
+        std::cout << "[FES] Loaded " << profile.size()
+                  << " biomimetic points from " << csv_path << ".\n";
     }
     double on_s = 0.0;
     double ramp_up_s = 0.0;
@@ -285,35 +313,45 @@ void configure_fes_pattern(FesPatternType type)
         cfg.channel < 1 || cfg.channel > 5)
     {
         std::cout << "[WARNING] Invalid channel. Configuration cancelled.\n";
-        return;
+        return false;
     }
-    if (!read_terminal_double("Target current [mA, >0 and <=150]: ", cfg.current_mA) ||
+    const char *current_prompt = type == FesPatternType::BIOMIMETIC
+        ? "Maximum ON current [mA, >0 and <=150]: "
+        : "Target current [mA, >0 and <=150]: ";
+    if (!read_terminal_double(current_prompt, cfg.current_mA) ||
         !std::isfinite(cfg.current_mA) || cfg.current_mA <= 0.0 || cfg.current_mA > 150.0)
     {
         std::cout << "[WARNING] Invalid current. Configuration cancelled.\n";
-        return;
+        return false;
+    }
+    if (type == FesPatternType::BIOMIMETIC &&
+        (!read_terminal_double("Minimum ON current [mA, >=0 and <=maximum]: ", cfg.current_min_mA) ||
+         !std::isfinite(cfg.current_min_mA) || cfg.current_min_mA < 0.0 ||
+         cfg.current_min_mA > cfg.current_mA))
+    {
+        std::cout << "[WARNING] Invalid minimum current. Configuration cancelled.\n";
+        return false;
     }
     if (!read_terminal_double("Frequency [Hz, 1-1000]: ", cfg.frequency_Hz) ||
         !std::isfinite(cfg.frequency_Hz) || cfg.frequency_Hz < 1.0 || cfg.frequency_Hz > 1000.0)
     {
         std::cout << "[WARNING] Invalid frequency. Configuration cancelled.\n";
-        return;
+        return false;
     }
     if (!read_terminal_int("Pulse width per phase [us, 10-4095]: ", cfg.pulse_width_us) ||
         cfg.pulse_width_us < 10 || cfg.pulse_width_us > 4095)
     {
         std::cout << "[WARNING] Invalid pulse width. Configuration cancelled.\n";
-        return;
+        return false;
     }
     if (!read_terminal_double("ON duration [s, >0]: ", on_s) ||
         !std::isfinite(on_s) || on_s < 0.001 || on_s > 3600.0)
     {
         std::cout << "[WARNING] Invalid ON duration (1 ms to 3600 s).\n";
-        return;
+        return false;
     }
 
     cfg.on_ms = static_cast<int>(std::lround(on_s * 1000.0));
-    cfg.off_ms = static_cast<int>(std::lround(workshop_settings.off_to_on_ratio * cfg.on_ms));
 
     if (type == FesPatternType::TRAPEZOIDAL)
     {
@@ -322,22 +360,103 @@ void configure_fes_pattern(FesPatternType type)
             !std::isfinite(ramp_up_s) || ramp_up_s < 0.0 || ramp_up_s > on_s)
         {
             std::cout << "[WARNING] Invalid ramp UP duration.\n";
-            return;
+            return false;
         }
         if (!read_terminal_double("Ramp DOWN duration [s, >=0]: ", ramp_down_s) ||
             !std::isfinite(ramp_down_s) || ramp_down_s < 0.0 || ramp_down_s > on_s)
         {
             std::cout << "[WARNING] Invalid ramp DOWN duration.\n";
-            return;
+            return false;
         }
         cfg.ramp_up_ms = static_cast<int>(std::lround(ramp_up_s * 1000.0));
         cfg.ramp_down_ms = static_cast<int>(std::lround(ramp_down_s * 1000.0));
         if (cfg.ramp_up_ms + cfg.ramp_down_ms > cfg.on_ms)
         {
             std::cout << "[WARNING] UP + DOWN cannot exceed ON duration.\n";
-            return;
+            return false;
         }
     }
+    return true;
+}
+
+static bool read_alternating_movement(FesMovement &movement, const char *label,
+                                      const char *csv_path, const char *pause_prompt)
+{
+    std::cout << "\n--- " << label << " ---\n";
+    int type = 0;
+    if (!read_terminal_int("Shape [4=rectangular, 5=trapezoidal, 6=biomimetic]: ", type) ||
+        type < 4 || type > 6)
+    {
+        std::cout << "[WARNING] Invalid shape. Configuration cancelled.\n";
+        return false;
+    }
+
+    movement.type = type == 4 ? FesPatternType::RECTANGULAR :
+                    type == 5 ? FesPatternType::TRAPEZOIDAL : FesPatternType::BIOMIMETIC;
+    if (!read_fes_movement(movement.type, movement.config, movement.profile, csv_path))
+        return false;
+
+    double pause_s = 0.0;
+    if (!read_terminal_double(pause_prompt, pause_s) ||
+        !std::isfinite(pause_s) || pause_s < 0.001 || pause_s > 3600.0)
+    {
+        std::cout << "[WARNING] Invalid pause (1 ms to 3600 s). Configuration cancelled.\n";
+        return false;
+    }
+    movement.config.off_ms = static_cast<int>(std::lround(pause_s * 1000.0));
+    return true;
+}
+
+// Pattern configuration runs in the terminal thread, before the runtime snapshot.
+void configure_fes_pattern(FesPatternType type)
+{
+    {
+        std::lock_guard<std::mutex> guard(fes_config_mutex);
+        if (fes_pattern_running.load())
+        {
+            std::cout << "[WARNING] Cannot reconfigure FES during an active pattern.\n";
+            return;
+        }
+        if (type == FesPatternType::BIOMIMETIC || type == FesPatternType::FLEXION_EXTENSION)
+            selected_fes_pattern.store(FesPatternType::NONE);
+    }
+
+    if (type == FesPatternType::FLEXION_EXTENSION)
+    {
+        FesSequenceConfig sequence;
+        sequence.movement_count = 2;
+        auto &flexion = sequence.movements[0];
+        auto &extension = sequence.movements[1];
+        if (!read_alternating_movement(flexion, "BICEPS / FLEXION",
+                workshop_settings.biomimetic_csv_path, "Pause biceps -> triceps [s]: ") ||
+            !read_alternating_movement(extension, "TRICEPS / EXTENSION",
+                workshop_settings.triceps_biomimetic_csv_path, "Pause triceps -> biceps [s]: "))
+            return;
+
+        if (flexion.config.channel == extension.config.channel)
+        {
+            std::cout << "[WARNING] Biceps and triceps must use different channels.\n";
+            return;
+        }
+        if (!read_terminal_int("Number of flexion-extension cycles [>=1]: ", sequence.repetitions) ||
+            sequence.repetitions < 1)
+        {
+            std::cout << "[WARNING] Invalid cycle count. Configuration cancelled.\n";
+            return;
+        }
+
+        std::lock_guard<std::mutex> guard(fes_config_mutex);
+        flexion_extension_config = std::move(sequence);
+        selected_fes_pattern.store(type);
+        std::cout << "[FES] Alternating biceps / triceps selected.\n";
+        return;
+    }
+
+    FesPatternConfig cfg;
+    std::vector<BiomimeticPoint> loaded_biomimetic;
+    if (!read_fes_movement(type, cfg, loaded_biomimetic, workshop_settings.biomimetic_csv_path))
+        return;
+    cfg.off_ms = static_cast<int>(std::lround(workshop_settings.off_to_on_ratio * cfg.on_ms));
 
     if (!read_terminal_int("Number of repetitions [>=1]: ", cfg.repetitions) ||
         cfg.repetitions < 1)
@@ -346,21 +465,32 @@ void configure_fes_pattern(FesPatternType type)
         return;
     }
 
-    if (type == FesPatternType::RECTANGULAR)
-        rectangular_config = cfg;
-    else if (type == FesPatternType::TRAPEZOIDAL)
-        trapezoidal_config = cfg;
-    else if (type == FesPatternType::BIOMIMETIC)
     {
-        std::lock_guard<std::mutex> guard(biomimetic_config_mutex);
-        biomimetic_config = cfg;
-        biomimetic_profile = std::move(loaded_biomimetic);
+        std::lock_guard<std::mutex> guard(fes_config_mutex);
+        if (fes_pattern_running.load())
+        {
+            std::cout << "[WARNING] Cannot reconfigure FES during an active pattern.\n";
+            return;
+        }
+        if (type == FesPatternType::RECTANGULAR)
+            rectangular_config = cfg;
+        else if (type == FesPatternType::TRAPEZOIDAL)
+            trapezoidal_config = cfg;
+        else if (type == FesPatternType::BIOMIMETIC)
+        {
+            biomimetic_config = cfg;
+            biomimetic_profile = std::move(loaded_biomimetic);
+        }
+        selected_fes_pattern.store(type);
     }
-    selected_fes_pattern.store(type);
 
     std::cout << "[FES] " << fes_pattern_name(type) << " selected: channel "
-              << cfg.channel << ", " << cfg.current_mA << " mA, "
-              << cfg.frequency_Hz << " Hz, PW " << cfg.pulse_width_us
+              << cfg.channel;
+    if (type == FesPatternType::BIOMIMETIC)
+        std::cout << ", ON current " << cfg.current_min_mA << ".." << cfg.current_mA << " mA";
+    else
+        std::cout << ", " << cfg.current_mA << " mA";
+    std::cout << ", " << cfg.frequency_Hz << " Hz, PW " << cfg.pulse_width_us
               << " us, ON " << cfg.on_ms / 1000.0 << " s, OFF "
               << cfg.off_ms / 1000.0 << " s, repetitions " << cfg.repetitions;
     if (type == FesPatternType::TRAPEZOIDAL)

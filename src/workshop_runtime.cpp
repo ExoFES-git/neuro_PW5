@@ -140,13 +140,20 @@ bool antig_90s_completed = false;
 
 /* ── FES runtime state ─────────────────────────────────── */
 // Independent snapshot for the ongoing trial; never loaded from disk in loop().
-std::vector<BiomimeticPoint> active_biomimetic_profile;
 FesPatternType active_fes_pattern = FesPatternType::NONE;
-FesPatternConfig active_fes_config;
+FesSequenceConfig active_fes_sequence;
 std::atomic<bool> fes_pattern_running{false};
 bool fes_phase_started = false; // Start the FES clock only once AntiG is active.
-FesPatternPhase fes_phase = FesPatternPhase::IDLE;
-int fes_rep = 0;
+FesSequenceState fes_state;
+
+void report_fes_phase()
+{
+    std::cout << "[FES] Repetition " << fes_state.repetition << "/"
+              << active_fes_sequence.repetitions;
+    if (active_fes_pattern == FesPatternType::FLEXION_EXTENSION)
+        std::cout << (fes_state.movement == 0 ? " Biceps / flexion" : " Triceps / extension");
+    std::cout << (fes_state.phase == FesPatternPhase::ON ? " -> ON.\n" : " -> OFF.\n");
+}
 
 /* ── Generic Variables ────────────────────────────────────── */
 
@@ -323,12 +330,11 @@ void loop()
             antig_90s_completed = false;
             fes_pattern_running = false;
             fes_phase_started = false;
-            fes_phase = FesPatternPhase::IDLE;
+            fes_state = {};
             active_fes_pattern = FesPatternType::NONE;
-            active_biomimetic_profile.clear();
+            active_fes_sequence = {};
             for (double &c : stim_current)
                 c = 0.0;
-            fes_rep = 0;
             fes_phase_timer.reset();
             p24_keepalive_timer.reset();
 
@@ -543,6 +549,7 @@ void loop()
     case RECTANGULAR:
     case TRAPEZOIDAL:
     case BIOMIMETIC:
+    case FLEXION_EXTENSION:
         // Configuration is collected by terminal_input(), before command 7.
         break;
 
@@ -560,32 +567,40 @@ void loop()
             motion_sub_state = TO_TORQUE;
             Ally.reset();
 
-            active_fes_pattern = FesPatternType::NONE;
-            const FesPatternType requested_pattern = selected_fes_pattern.load();
-            if (requested_pattern != FesPatternType::NONE && P24_initialized)
             {
-                active_fes_pattern = requested_pattern;
-                if (requested_pattern == FesPatternType::RECTANGULAR)
-                    active_fes_config = rectangular_config;
-                else if (requested_pattern == FesPatternType::TRAPEZOIDAL)
-                    active_fes_config = trapezoidal_config;
-                else if (requested_pattern == FesPatternType::BIOMIMETIC)
+                std::lock_guard<std::mutex> guard(fes_config_mutex);
+                active_fes_pattern = FesPatternType::NONE;
+                active_fes_sequence = {};
+                const FesPatternType requested_pattern = selected_fes_pattern.load();
+                if (requested_pattern != FesPatternType::NONE && P24_initialized)
                 {
-                    // Snapshot once before the trial, never in the 100-Hz loop.
-                    std::lock_guard<std::mutex> guard(biomimetic_config_mutex);
-                    active_fes_config = biomimetic_config;
-                    active_biomimetic_profile = biomimetic_profile;
+                    active_fes_pattern = requested_pattern;
+                    if (requested_pattern == FesPatternType::FLEXION_EXTENSION)
+                        active_fes_sequence = flexion_extension_config;
+                    else
+                    {
+                        auto &movement = active_fes_sequence.movements[0];
+                        movement.type = requested_pattern;
+                        if (requested_pattern == FesPatternType::RECTANGULAR)
+                            movement.config = rectangular_config;
+                        else if (requested_pattern == FesPatternType::TRAPEZOIDAL)
+                            movement.config = trapezoidal_config;
+                        else if (requested_pattern == FesPatternType::BIOMIMETIC)
+                        {
+                            movement.config = biomimetic_config;
+                            movement.profile = biomimetic_profile;
+                        }
+                        active_fes_sequence.movement_count = 1;
+                        active_fes_sequence.repetitions = movement.config.repetitions;
+                    }
                 }
-            }
-            else if (requested_pattern != FesPatternType::NONE)
-            {
-                std::cout << "[WARNING] P24 not initialized; starting AntiG WITHOUT FES.\n";
+                else if (requested_pattern != FesPatternType::NONE)
+                    std::cout << "[WARNING] P24 not initialized; starting AntiG WITHOUT FES.\n";
+                fes_pattern_running = (active_fes_pattern != FesPatternType::NONE);
             }
 
-            fes_pattern_running = (active_fes_pattern != FesPatternType::NONE);
             fes_phase_started = false;
-            fes_phase = fes_pattern_running ? FesPatternPhase::ON : FesPatternPhase::IDLE;
-            fes_rep = fes_pattern_running ? 1 : 0;
+            fes_state = {};
             fes_phase_timer.reset();
             p24_keepalive_timer.reset();
             for (double &c : stim_current) c = 0.0;
@@ -701,36 +716,24 @@ void loop()
             if (!fes_phase_started)
             {
                 fes_phase_started = true;
-                fes_phase = FesPatternPhase::ON;
+                fes_state.phase = FesPatternPhase::ON;
                 fes_phase_timer.start();
                 p24_keepalive_timer.start();
                 std::cout << "[FES] " << fes_pattern_name(active_fes_pattern)
-                          << " pattern started: repetition 1/"
-                          << active_fes_config.repetitions << " (ON).\n";
+                          << " pattern started.\n";
+                report_fes_phase();
             }
 
             // Read the elapsed time BEFORE checking the transition. The same
             // 100-Hz control callback drives both the timing and the envelope.
             const long long phase_elapsed_ms = fes_phase_timer.get_elapsed_time_ms();
-            if (fes_phase == FesPatternPhase::ON &&
-                phase_elapsed_ms >= active_fes_config.on_ms)
+            if (advance_fes_phase(active_fes_sequence, fes_state, phase_elapsed_ms))
             {
-                fes_phase = FesPatternPhase::OFF;
                 fes_phase_timer.reset();
-                fes_phase_timer.start();
-                stim_mode = STIM_IDLE;
-                std::cout << "[FES] Repetition " << fes_rep << "/"
-                          << active_fes_config.repetitions << " -> OFF.\n";
-            }
-            else if (fes_phase == FesPatternPhase::OFF &&
-                     phase_elapsed_ms >= active_fes_config.off_ms)
-            {
-                if (fes_rep >= active_fes_config.repetitions)
+                if (fes_state.phase == FesPatternPhase::COMPLETE)
                 {
                     fes_pattern_running = false;
                     fes_phase_started = false;
-                    fes_phase = FesPatternPhase::COMPLETE;
-                    fes_phase_timer.reset();
                     p24_keepalive_timer.reset();
                     stim_mode = STIM_WAIT;
                     for (double &c : current) c = 0.0;
@@ -738,31 +741,29 @@ void loop()
                     std::cout << "[FES] " << fes_pattern_name(active_fes_pattern)
                               << " pattern completed. FES remains initialized; AntiG continues.\n";
                     active_fes_pattern = FesPatternType::NONE;
-                    active_biomimetic_profile.clear();
+                    active_fes_sequence = {};
                 }
                 else
                 {
-                    ++fes_rep;
-                    fes_phase = FesPatternPhase::ON;
-                    fes_phase_timer.reset();
                     fes_phase_timer.start();
-                    std::cout << "[FES] Repetition " << fes_rep << "/"
-                              << active_fes_config.repetitions << " -> ON.\n";
+                    report_fes_phase();
                 }
             }
 
             if (fes_pattern_running)
             {
+                const auto &movement = active_fes_sequence.movements[fes_state.movement];
+                const auto &cfg = movement.config;
                 for (double &c : stim_current) c = 0.0;
                 for (double &c : current) c = 0.0;
 
-                if (fes_phase == FesPatternPhase::ON)
+                if (fes_state.phase == FesPatternPhase::ON)
                 {
                     const long long t_ms = fes_phase_timer.get_elapsed_time_ms();
                     const double command_mA = current_during_fes_on(
-                        active_fes_config, active_fes_pattern, t_ms, active_biomimetic_profile);
-                    stim_current[active_fes_config.channel - 1] = command_mA;
-                    current[active_fes_config.channel - 1] = command_mA;
+                        cfg, movement.type, t_ms, movement.profile);
+                    stim_current[cfg.channel - 1] = command_mA;
+                    current[cfg.channel - 1] = command_mA;
                     stim_mode = STIM_ON;
                 }
                 else
@@ -771,12 +772,12 @@ void loop()
                 }
 
                 const int period_ms = std::max(1, static_cast<int>(
-                    std::lround(1000.0 / active_fes_config.frequency_Hz)));
+                    std::lround(1000.0 / cfg.frequency_Hz)));
                 p24_stimulator.packet_number %= 64;
                 errno = 0;
                 const bool sent = p24_stimulator.stimulate(
                     &p24_stimulator.stim_device, current,
-                    period_ms, active_fes_config.pulse_width_us);
+                    period_ms, cfg.pulse_width_us);
                 const int update_errno = errno;
 
                 if (!sent)

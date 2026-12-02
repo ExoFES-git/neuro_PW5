@@ -4,8 +4,8 @@
 //                       EXO + FES STUDENT WORKSHOP
 // ============================================================================
 // EDIT THIS FILE for workshop-level settings.
-// PATTERN PARAMETERS are entered at the terminal (commands 4, 5, and 6).
-// BIOMIMETIC SHAPE is edited in patterns/biomimetic.csv.
+// PATTERN PARAMETERS are entered at the terminal (commands 4, 5, 6, and 10).
+// BIOMIMETIC SHAPES are read from the paths configured below.
 //
 // Do not change USB, ML_Init/ML_Update/ML_Stop, or the emergency STOP logic
 // when experimenting with stimulation envelopes.
@@ -42,6 +42,7 @@ int main()
     // The CSV axes must both be normalized [0, 1].
     // ========================================================================
     settings.biomimetic_csv_path = "./patterns/biomimetic.csv";
+    settings.triceps_biomimetic_csv_path = "./patterns/biomimetic_triceps.csv";
 
     // ========================================================================
     // BOX 5 - RUN WORKSHOP

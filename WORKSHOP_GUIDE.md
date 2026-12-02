@@ -55,6 +55,7 @@ Enter a **number followed by Enter** to execute a command. Enter **Space + Enter
 | `4` — RECTANGULAR | Configures and selects constant-current ON periods. | Prompts for stimulation settings. |
 | `5` — TRAPEZOIDAL | Configures and selects ramps plus a plateau. | Prompts for the same settings and both ramp durations. |
 | `6` — BIOMIMETIC | Loads `patterns/biomimetic.csv`, then configures and selects the pattern. | Reports the loaded points and prompts for stimulation settings. |
+| `10` — ALTERNATING BICEPS / TRICEPS | Configures flexion and extension on two different channels. | Prompts for each muscle's pattern and timing, then the number of cycles. |
 | `7` — START EXERCISE | Starts AntiG, with the selected FES pattern if available. | AntiG starts first; stimulation starts once the Exo enters AntiG. |
 | `8` — STOP EXO + FES | Requests the STOP procedure for both systems. | STOP messages for Exo and FES. |
 | `9` — EXIT | Closes the session and the log **after STOP**. | A closure message; follow the terminal instructions to terminate the process. |
@@ -66,7 +67,7 @@ Enter a **number followed by Enter** to execute a command. Enter **Space + Enter
 ```text
 1  Enable Exo and start logging
 2  Move to the start position
-4 / 5 / 6  Select and configure a pattern (optional)
+4 / 5 / 6 / 10  Select and configure a pattern (optional)
 7  Start AntiG and the selected FES pattern
 8  Stop Exo and FES when instructed
 9  Close the session
@@ -76,7 +77,7 @@ After a STOP, to start another exercise in the same session, follow the program'
 
 ---
 
-## 3. The three stimulation patterns
+## 3. Stimulation patterns
 
 All three patterns use the same basic settings:
 
@@ -84,18 +85,28 @@ All three patterns use the same basic settings:
 |---|---|
 | **Physical P24 channel** (`1`–`5`) | The output connected to the muscle you intend to stimulate. |
 | **Target current** (mA) | Constant ON current for the rectangle; peak current for trapezoidal and biomimetic patterns. |
-| **Frequency** (Hz) | Repetition frequency of the electrical stimulation pulses, held constant during the trial. |
-| **Pulse width per phase** (µs) | Duration of each phase of the biphasic stimulation pulse, held constant during the trial. |
+| **Frequency** (Hz) | Repetition frequency of the electrical stimulation pulses for the configured muscle. |
+| **Pulse width per phase** (µs) | Duration of each phase of the biphasic pulse for the configured muscle. |
 | **ON duration** (s) | Length of one active-envelope interval. |
 | **Number of repetitions** | Number of ON/OFF cycles to perform. |
 
-The duration of OFF is shared across all patterns:
+For single-channel commands `4`, `5`, and `6`, OFF is computed as:
 
 \[
 T_{\mathrm{OFF}}=1.5\,T_{\mathrm{ON}}
 \]
 
 During **OFF**, the software commands **zero current**. The Exo remains in AntiG during both ON and OFF. When the last OFF interval finishes, the FES pattern ends but **AntiG continues** until the Exo exercise ends or you issue STOP.
+
+### Alternating biceps and triceps — command `10`
+
+Enter the shape, physical P24 channel, stimulation settings and ON duration for each muscle. Use two different channels. Enter a positive pause in seconds after each ON interval. A cycle follows this order:
+
+```text
+Biceps ON (flexion) -> both OFF -> Triceps ON (extension) -> both OFF
+```
+
+The two pauses are entered separately. The last cycle also includes the pause after triceps. The sequence starts with the biceps once the Exo enters AntiG. Switching follows the entered times and is independent of elbow position. In this mode, the biceps biomimetic shape is read from `patterns/biomimetic.csv` and the triceps shape from `patterns/biomimetic_triceps.csv`, when selected.
 
 ### A. Rectangular — command `4`
 
@@ -145,16 +156,18 @@ The biomimetic envelope is read from the fixed file:
 patterns/biomimetic.csv
 ```
 
-The file defines the **shape**, not the absolute current or duration. You enter the **peak current** and **ON duration** in the terminal; the program scales the CSV accordingly.
+The file defines the **shape**, not the absolute current or duration. You enter the **maximum ON current**, **minimum ON current**, and **ON duration** in the terminal; the program scales the CSV accordingly. The minimum must be between zero and the maximum.
 
 For a normalized envelope \(f(\tau)\):
 
 \[
 \tau=\frac{t}{T_{\mathrm{ON}}},\qquad
-I(t)=I_{\mathrm{peak}}\,f(\tau)
+I(t)=I_{\min}+(I_{\max}-I_{\min})\,f(\tau)
 \]
 
-For instance, with `ON = 2.5 s` and `peak = 20 mA`, the CSV point `(0.4, 0.8)` corresponds to **1.0 s and 16 mA**.
+For instance, with `ON = 2.5 s`, `minimum = 0 mA`, and `maximum = 20 mA`, the CSV point `(0.4, 0.8)` corresponds to **1.0 s and 16 mA**.
+
+A CSV amplitude of zero commands the minimum ON current; an amplitude of one commands the maximum. With a positive minimum, ON starts at that minimum and OFF returns to zero. Setting the minimum to zero restores the original scaling. The CSV still requires normalized zero endpoints.
 
 #### How to write the CSV
 

@@ -1,5 +1,7 @@
 #include "workshop_runtime.hpp"
+#include "data_logger.hpp"
 #include "fes_patterns.hpp"
+#include "ml_stimulator.h"
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -22,6 +24,7 @@ void print_menu()
     std::cout << "4 - RECTANGULAR\n";
     std::cout << "5 - TRAPEZOIDAL\n";
     std::cout << "6 - BIOMIMETIC\n";
+    std::cout << "10 - ALTERNATING BICEPS / TRICEPS\n";
 
     std::cout << "\n--- Exercise ---\n";
     std::cout << "7 - START EXERCISE\n";
@@ -79,6 +82,10 @@ void terminal_input()
 
         case BIOMIMETIC:
             configure_fes_pattern(FesPatternType::BIOMIMETIC);
+            break;
+
+        case FLEXION_EXTENSION:
+            configure_fes_pattern(FesPatternType::FLEXION_EXTENSION);
             break;
 
         case ENABLE_EXO:

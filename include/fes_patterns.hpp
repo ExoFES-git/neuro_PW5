@@ -1,5 +1,7 @@
 #pragma once
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,6 +21,7 @@ struct FesPatternConfig
     int repetitions = 1;
     int ramp_up_ms = 0;       // Trapezoid: included in ON
     int ramp_down_ms = 0;     // Trapezoid: included in ON
+    double current_min_mA = 0.0; // Biomimetic: minimum during ON only
 };
 
 enum class FesPatternType
@@ -26,7 +29,8 @@ enum class FesPatternType
     NONE,
     RECTANGULAR,
     TRAPEZOIDAL,
-    BIOMIMETIC
+    BIOMIMETIC,
+    FLEXION_EXTENSION
 };
 
 enum class FesPatternPhase
@@ -43,12 +47,34 @@ struct BiomimeticPoint
     double current_norm;
 };
 
+struct FesMovement
+{
+    FesPatternType type = FesPatternType::NONE;
+    FesPatternConfig config;
+    std::vector<BiomimeticPoint> profile;
+};
+
+struct FesSequenceConfig
+{
+    std::array<FesMovement, 2> movements; // Flexion first, extension second.
+    std::size_t movement_count = 0;
+    int repetitions = 1;
+};
+
+struct FesSequenceState
+{
+    FesPatternPhase phase = FesPatternPhase::IDLE;
+    std::size_t movement = 0;
+    int repetition = 1;
+};
+
 // Terminal-configured values. The runtime snapshots them at exercise start.
 extern FesPatternConfig rectangular_config;
 extern FesPatternConfig trapezoidal_config;
 extern FesPatternConfig biomimetic_config;
-extern std::mutex biomimetic_config_mutex;
+extern std::mutex fes_config_mutex;
 extern std::vector<BiomimeticPoint> biomimetic_profile;
+extern FesSequenceConfig flexion_extension_config;
 extern std::atomic<FesPatternType> selected_fes_pattern;
 
 const char *fes_pattern_name(FesPatternType type);
@@ -58,3 +84,5 @@ double current_during_fes_on(const FesPatternConfig &cfg,
     FesPatternType type, long long elapsed_ms,
     const std::vector<BiomimeticPoint> &active_biomimetic_profile);
 void configure_fes_pattern(FesPatternType type);
+bool advance_fes_phase(const FesSequenceConfig &sequence, FesSequenceState &state,
+                       long long elapsed_ms);

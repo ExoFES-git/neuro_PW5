@@ -22,4 +22,5 @@ struct WorkshopSettings
 
     // Fixed path: never requested from terminal. Relative to working directory.
     const char *biomimetic_csv_path = "./patterns/biomimetic.csv";
+    const char *triceps_biomimetic_csv_path = "./patterns/biomimetic_triceps.csv";
 };
